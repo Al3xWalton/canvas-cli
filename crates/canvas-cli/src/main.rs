@@ -72,14 +72,26 @@ enum Command {
     Mcp(McpCommand),
     /// List your active courses.
     Courses,
-    /// List assignments due soon across your courses.
+    /// List assignments due soon across your courses, list every assignment
+    /// in one course (--all), or read one.
     Assignments {
+        /// Assignment to read in full: its Canvas link, or its id or part of
+        /// its name (with --course).
+        assignment: Option<String>,
         /// How far ahead to look: a number with m, h, d or w.
-        #[arg(long, default_value = "7d", value_parser = canvas_api::parse_window)]
+        #[arg(
+            long,
+            default_value = "7d",
+            value_parser = canvas_api::parse_window,
+            conflicts_with_all = ["assignment", "all"]
+        )]
         due: chrono::Duration,
         /// Only this course: an id, code or part of the name.
         #[arg(long)]
         course: Option<String>,
+        /// Every assignment in --course, dated or not, past or future.
+        #[arg(long, requires = "course", conflicts_with = "assignment")]
+        all: bool,
     },
     /// List a course's modules and their items.
     Modules {
@@ -1364,32 +1376,59 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 }
             }
         }
-        Command::Assignments { due, course } => {
+        Command::Assignments {
+            assignment,
+            due,
+            course,
+            all,
+        } => {
             let client = client(&config)?;
+            if let Some(text) = assignment {
+                let at = canvas_api::resolve_assignment(&client, course.as_deref(), &text).await?;
+                let detail = client.assignment(at).await?;
+                if cli.json {
+                    print_json(&detail);
+                } else {
+                    out!("{}", assignment_text(&detail));
+                }
+                return Ok(());
+            }
             let course = match course {
-                Some(text) => Some(canvas_api::resolve_course(&client, &text).await?.id),
+                Some(text) => Some(canvas_api::resolve_course(&client, &text).await?),
                 None => None,
             };
-            let list =
-                canvas_api::upcoming_assignments(&client, due, chrono::Utc::now(), course).await?;
+            let list = match &course {
+                Some(course) if all => canvas_api::course_assignments(&client, course).await?,
+                _ => {
+                    let id = course.as_ref().map(|c| c.id);
+                    canvas_api::upcoming_assignments(&client, due, chrono::Utc::now(), id).await?
+                }
+            };
             if cli.json {
                 print_json(&list);
             } else if list.is_empty() {
-                out!("Nothing due.");
+                out!(
+                    "{}",
+                    if all {
+                        "No assignments."
+                    } else {
+                        "Nothing due."
+                    }
+                );
             } else {
                 for u in &list {
                     let when = u
                         .assignment
                         .due_at
-                        .map(|d| {
-                            d.with_timezone(&chrono::Local)
-                                .format("%a %d %b %H:%M")
-                                .to_string()
-                        })
-                        .unwrap_or_default();
+                        .map_or_else(|| "no due date".to_owned(), local_time);
                     let done = if u.submitted { "submitted" } else { "" };
+                    let id = if all {
+                        format!("{:<8} ", u.assignment.id)
+                    } else {
+                        String::new()
+                    };
                     out!(
-                        "{when:<17} {:<22} {:<10} {}",
+                        "{id}{when:<17} {:<22} {:<10} {}",
                         u.course,
                         done,
                         u.assignment.name
@@ -1554,6 +1593,109 @@ fn print_discussion(d: &canvas_api::DiscussionThread) {
     }
 }
 
+/// One assignment as Markdown: dates, marking and how it is handed in,
+/// what it says, the course files it links to (as a `files get` command),
+/// and its rubric.
+fn assignment_text(d: &canvas_api::AssignmentDetail) -> String {
+    let a = &d.assignment;
+    let mut lines = vec![format!("# {}\n", a.name)];
+    let marking = match d.grading_type.as_deref() {
+        None | Some("points") => None,
+        Some("not_graded") => Some("not graded".to_owned()),
+        Some(other) => Some(format!("graded {}", other.replace('_', " "))),
+    };
+    let types: Vec<&str> = a
+        .submission_types
+        .iter()
+        .map(String::as_str)
+        .filter(|t| !matches!(*t, "none" | "not_graded"))
+        .collect();
+    let handed_in = if types.is_empty() {
+        "no submission".to_owned()
+    } else {
+        format!("submit by {}", types.join(", ").replace('_', " "))
+    };
+    let head = [
+        Some(a.due_at.map_or_else(
+            || "no due date".to_owned(),
+            |t| format!("due {}", local_time(t)),
+        )),
+        a.points_possible.map(|p| format!("{p} points")),
+        marking,
+        Some(handed_in),
+        d.submitted.then(|| "submitted".to_owned()),
+        Some(a.html_url.clone()),
+    ];
+    lines.push(head.into_iter().flatten().collect::<Vec<_>>().join(" · "));
+    let window: Vec<String> = [
+        d.unlock_at.map(|t| format!("opens {}", local_time(t))),
+        a.lock_at.map(|t| format!("closes {}", local_time(t))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !window.is_empty() {
+        lines.push(window.join(" · "));
+    }
+    if d.locked {
+        let why = d
+            .lock_explanation
+            .as_deref()
+            .unwrap_or("Canvas gives no reason");
+        lines.push(format!("Locked: {why}"));
+    }
+    if let Some(quiz) = d.quiz_id {
+        lines.push(format!("Quiz {quiz}: see `canvas quizzes {}`", a.course_id));
+    }
+    if let Some(topic) = d.discussion_topic_id {
+        lines.push(format!(
+            "Discussion: `canvas discussions {} {topic}`",
+            a.course_id
+        ));
+    }
+    lines.push(String::new());
+    if !d.description.is_empty() {
+        lines.push(format!("{}\n", d.description));
+    }
+    if !d.file_ids.is_empty() {
+        let ids: Vec<String> = d.file_ids.iter().map(u64::to_string).collect();
+        lines.push(format!("## Linked files ({})\n", ids.len()));
+        lines.push(format!(
+            "canvas files get {} {}\n",
+            a.course_id,
+            ids.join(" ")
+        ));
+    }
+    if !d.rubric.is_empty() {
+        lines.push("## Rubric\n".to_owned());
+        for c in &d.rubric {
+            let name = if c.description.is_empty() {
+                "(untitled criterion)"
+            } else {
+                &c.description
+            };
+            let points = c
+                .points
+                .map(|p| format!(" ({p} points)"))
+                .unwrap_or_default();
+            lines.push(format!("- **{name}**{points}"));
+            if let Some(long) = &c.long_description {
+                lines.extend(long.lines().map(|line| format!("  {line}")));
+            }
+            for r in &c.ratings {
+                let points = r.points.map(|p| format!("{p}: ")).unwrap_or_default();
+                let long = r
+                    .long_description
+                    .as_deref()
+                    .map(|l| format!(" ({})", l.replace('\n', " ")))
+                    .unwrap_or_default();
+                lines.push(format!("  - {points}{}{long}", r.description));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
 /// Prints one reply and, indented beneath it, the replies to it.
 fn print_entry(e: &canvas_api::DiscussionEntry, depth: usize) {
     let pad = "  ".repeat(depth);
@@ -1661,7 +1803,97 @@ fn until(t: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{clean, no_files_error, shell_quote};
+    use super::{Cli, assignment_text, clean, no_files_error, shell_quote};
+    use clap::Parser;
+
+    #[test]
+    fn an_assignment_reads_as_markdown_with_a_files_get_command() {
+        let assignment: canvas_api::Assignment = serde_json::from_value(serde_json::json!({
+            "id": 12, "course_id": 1, "name": "Essay exemplars", "points_possible": 0.0,
+            "submission_types": ["none"],
+            "html_url": "https://canvas.example/courses/1/assignments/12"
+        }))
+        .unwrap();
+        let mut detail = canvas_api::AssignmentDetail {
+            assignment,
+            unlock_at: None,
+            grading_type: Some("pass_fail".into()),
+            submitted: false,
+            description: "Read these.".into(),
+            file_ids: vec![71, 72],
+            locked: true,
+            lock_explanation: None,
+            quiz_id: None,
+            discussion_topic_id: Some(41),
+            rubric: vec![canvas_api::RubricCriterion {
+                description: String::new(),
+                long_description: Some("Line one\nLine two".into()),
+                points: Some(10.0),
+                ratings: vec![canvas_api::RubricRating {
+                    description: "Good".into(),
+                    long_description: Some("a\nb".into()),
+                    points: Some(2.5),
+                }],
+            }],
+            untrusted_text: true,
+        };
+        let text = assignment_text(&detail);
+        assert!(text.starts_with("# Essay exemplars\n"), "{text}");
+        assert!(
+            text.contains(
+                "no due date · 0 points · graded pass fail · no submission · \
+                 https://canvas.example/courses/1/assignments/12"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("Locked: Canvas gives no reason"), "{text}");
+        assert!(
+            text.contains("Discussion: `canvas discussions 1 41`"),
+            "{text}"
+        );
+        assert!(text.contains("Read these."), "{text}");
+        assert!(text.contains("canvas files get 1 71 72"), "{text}");
+        assert!(
+            text.contains(
+                "- **(untitled criterion)** (10 points)\n  Line one\n  Line two\n  - 2.5: Good (a b)"
+            ),
+            "{text}"
+        );
+
+        detail.assignment.submission_types = vec!["online_upload".into(), "media_recording".into()];
+        detail.grading_type = Some("points".into());
+        detail.submitted = true;
+        let text = assignment_text(&detail);
+        assert!(
+            text.contains("0 points · submit by online upload, media recording · submitted"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn assignments_lists_reads_or_lists_a_whole_course() {
+        let parses = |args: &[&str]| {
+            Cli::try_parse_from(["canvas", "assignments"].iter().chain(args)).is_ok()
+        };
+        for good in [
+            &[][..],
+            &["--due", "2w"],
+            &["--course", "ABC1020"],
+            &["--course", "ABC1020", "--all"],
+            &["https://canvas.example/courses/1/assignments/2"],
+            &["--course", "ABC1020", "essay exemplars"],
+        ] {
+            assert!(parses(good), "{good:?} should parse");
+        }
+        for bad in [
+            &["--all"][..],
+            &["--course", "ABC1020", "--all", "--due", "2d"],
+            &["--course", "ABC1020", "--all", "essay"],
+            &["--due", "2d", "essay"],
+        ] {
+            assert!(!parses(bad), "{bad:?} should be refused");
+        }
+    }
 
     #[test]
     fn files_get_without_files_shows_its_own_usage() {

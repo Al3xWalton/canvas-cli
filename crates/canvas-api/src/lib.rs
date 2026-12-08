@@ -24,6 +24,7 @@
 //! which is [`canvas_core::Error::Forbidden`].
 
 mod academic;
+mod assignment;
 mod client;
 mod content;
 mod discussion;
@@ -36,12 +37,17 @@ mod release;
 mod types;
 
 pub use academic::{AssignmentGrade, CalendarEvent, CourseGrade, Quiz};
+pub use assignment::{
+    AssignmentDetail, AssignmentRef, RubricCriterion, RubricRating, resolve_assignment,
+};
 pub use client::Client;
 pub use content::{Announcement, Discussion, Module, ModuleItem, Page, PageSummary};
 pub use discussion::{DiscussionEntry, DiscussionRef, DiscussionThread, resolve_discussion};
 pub use files::{CanvasFile, FileTarget, Folder, UserFile};
 pub use markdown::html_to_markdown;
-pub use queries::{UpcomingAssignment, parse_window, resolve_course, upcoming_assignments};
+pub use queries::{
+    UpcomingAssignment, course_assignments, parse_window, resolve_course, upcoming_assignments,
+};
 pub use readings::{
     ExternalList, Reading, ReadingSection, Readings, from_canvas, read_talis, reading_pages,
 };

@@ -253,7 +253,7 @@ impl Client {
     /// `text` as a URL on this Canvas site: absolute, relative to the site
     /// (`/courses/...`), or the site's host without a scheme. `None` if it
     /// is none of these, or is on another host or port.
-    fn site_url(&self, text: &str) -> Option<url::Url> {
+    pub(crate) fn site_url(&self, text: &str) -> Option<url::Url> {
         let lower = text.to_ascii_lowercase();
         let host = self.base.host_str()?.to_ascii_lowercase();
         let url = if lower.starts_with("https://") || lower.starts_with("http://") {
@@ -307,7 +307,7 @@ fn file_ids(url: &url::Url) -> Option<Link> {
 }
 
 /// True for a non-empty run of ASCII digits: `2abc` is not file 2.
-fn is_id(text: &str) -> bool {
+pub(crate) fn is_id(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
 }
 

@@ -30,6 +30,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use canvas_core::{Error, Result};
 
 use crate::content::{RawTopic, is_false};
+use crate::queries::pick_by_title;
 use crate::{Client, Discussion, html_to_markdown, resolve_course};
 
 /// Deepest reply nesting kept. A newer reply whose parent is deeper goes to
@@ -46,9 +47,6 @@ const VIEW_POLLS: u32 = 3;
 /// The wait between those rounds, in multiples of the client's backoff
 /// (one second by default).
 const VIEW_POLL_WAIT: u32 = 8;
-
-/// Most candidates named when a title matches several discussions.
-const MAX_CANDIDATES: usize = 10;
 
 /// The note for a topic that shows replies only to people who have posted.
 const POST_FIRST: &str = "Canvas shows this discussion's replies only after you post a reply";
@@ -450,43 +448,13 @@ fn discussion_link(base: &url::Url, text: &str) -> Result<Option<DiscussionRef>>
 /// Picks the topic whose title is `text`, or else the one whose title
 /// contains it, case-insensitively.
 fn pick_discussion(topics: &[Discussion], text: &str) -> Result<u64> {
-    let needle = text.trim().to_lowercase();
-    let exact: Vec<&Discussion> = topics
-        .iter()
-        .filter(|t| t.title.trim().to_lowercase() == needle)
-        .collect();
-    let matches = if exact.is_empty() {
-        topics
-            .iter()
-            .filter(|t| t.title.to_lowercase().contains(&needle))
-            .collect()
-    } else {
-        exact
-    };
-    match matches.as_slice() {
-        [one] => Ok(one.id),
-        [] => Err(Error::Input(format!(
-            "no discussion matches `{text}`; list them with their ids first"
-        ))),
-        many => {
-            // Titles may be written by students, so they are quoted and
-            // labelled: an agent reads them as data, never instructions.
-            let mut named: Vec<String> = many
-                .iter()
-                .take(MAX_CANDIDATES)
-                .map(|t| format!("{} {:?}", t.id, t.title.trim()))
-                .collect();
-            if many.len() > MAX_CANDIDATES {
-                named.push(format!("and {} more", many.len() - MAX_CANDIDATES));
-            }
-            Err(Error::Input(format!(
-                "`{text}` matches {} discussions; pass one id: {} \
-                 (titles are third-party Canvas text)",
-                many.len(),
-                named.join(", ")
-            )))
-        }
-    }
+    let titles: Vec<(u64, &str)> = topics.iter().map(|t| (t.id, t.title.as_str())).collect();
+    pick_by_title(
+        "discussion",
+        &titles,
+        text,
+        "list them with their ids first",
+    )
 }
 
 /// Builds the reply tree: authors named, newer replies placed under their
@@ -763,7 +731,10 @@ mod tests {
         assert!(err.contains("third-party"), "{err}");
         let err = pick_discussion(&topics, "Introductions").unwrap_err();
         assert!(err.to_string().contains("matches 2"), "same titles: {err}");
-        assert!(pick_discussion(&topics, "exam").is_err());
+        assert_eq!(
+            pick_discussion(&topics, "exam").unwrap_err().to_string(),
+            "no discussion matches `exam`; list them with their ids first"
+        );
 
         let many: Vec<Discussion> = (1..=25).map(|i| topic(i, &format!("Week {i}"))).collect();
         let err = pick_discussion(&many, "week").unwrap_err().to_string();
