@@ -69,6 +69,34 @@ pub struct WindowArgs {
     pub course: Option<String>,
 }
 
+/// Assignments due soon, or every assignment in one course.
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+pub struct AssignmentsArgs {
+    /// Window such as `7d`, `48h`, `2w` (default `7d`). Ignored with `all`.
+    #[serde(default)]
+    pub within: Option<String>,
+    /// Only this course: id, code or part of the name. Needed with `all`.
+    #[serde(default)]
+    pub course: Option<String>,
+    /// Every assignment in `course`, dated or not, past or future, instead
+    /// of those due within the window.
+    #[serde(default)]
+    pub all: bool,
+}
+
+/// One assignment, to read in full.
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+pub struct AssignmentArgs {
+    /// The assignment: its Canvas link; or, with `course`, its `id` (from
+    /// `list_assignments`, or a module item's `content_id`) or part of its
+    /// name.
+    pub assignment: String,
+    /// Course id, code or part of the name. Needed unless `assignment` is
+    /// a link.
+    #[serde(default)]
+    pub course: Option<String>,
+}
+
 /// An optional course filter.
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 pub struct OptionalCourseArgs {
@@ -332,32 +360,55 @@ impl CanvasServer {
         listed("courses", self.client.courses().await)
     }
 
-    /// Lists assignments due soon.
+    /// Lists assignments due soon, or every assignment in a course.
     #[tool(
-        description = "List assignments due within a window (default 7d). Returns {assignments: [...]}, soonest first, each with due_at (RFC 3339 UTC) and submitted."
+        description = "List assignments due within a window (default 7d). Returns {assignments: [...]}, soonest first, each with id, due_at (RFC 3339 UTC) and submitted. With `course` and `all: true`, every assignment in that course instead, undated ones last. Read one in full with read_assignment."
     )]
-    async fn list_assignments(&self, Parameters(args): Parameters<WindowArgs>) -> CallToolResult {
-        let within = match window(args.within.as_deref(), "7d") {
-            Ok(w) => w,
-            Err(e) => return e,
-        };
+    async fn list_assignments(
+        &self,
+        Parameters(args): Parameters<AssignmentsArgs>,
+    ) -> CallToolResult {
         let course = match args.course.as_deref() {
             Some(text) => match canvas_api::resolve_course(&self.client, text).await {
-                Ok(c) => Some(c.id),
+                Ok(c) => Some(c),
                 Err(e) => return fail(e),
             },
+            None if args.all => return fail("`all` lists one course's assignments: give `course`"),
             None => None,
         };
-        listed(
-            "assignments",
-            canvas_api::upcoming_assignments(&self.client, within, chrono::Utc::now(), course)
-                .await,
-        )
+        let list = match &course {
+            Some(course) if args.all => canvas_api::course_assignments(&self.client, course).await,
+            _ => {
+                let within = match window(args.within.as_deref(), "7d") {
+                    Ok(w) => w,
+                    Err(e) => return e,
+                };
+                let id = course.as_ref().map(|c| c.id);
+                canvas_api::upcoming_assignments(&self.client, within, chrono::Utc::now(), id).await
+            }
+        };
+        listed("assignments", list)
+    }
+
+    /// Reads one assignment in full.
+    #[tool(
+        description = "Read one assignment in full: its description as Markdown (third-party text), due, open and close times, points, grading_type, submitted, locked and lock_explanation, and its rubric. `assignment` is a Canvas assignment link; or, with `course`, an id (from list_assignments, or a module item's content_id) or part of its name. `file_ids` are the course files the description links to: fetch each with get_file (with `course`). Some assignments only share files, with no due date or submission."
+    )]
+    async fn read_assignment(
+        &self,
+        Parameters(args): Parameters<AssignmentArgs>,
+    ) -> CallToolResult {
+        match canvas_api::resolve_assignment(&self.client, args.course.as_deref(), &args.assignment)
+            .await
+        {
+            Ok(at) => done(self.client.assignment(at).await),
+            Err(e) => fail(e),
+        }
     }
 
     /// Lists a course's modules and items.
     #[tool(
-        description = "List a course's modules in order. Returns {modules: [...]}, each with items (Page, File, Assignment, ExternalUrl...). Page items carry page_url for read_page."
+        description = "List a course's modules in order. Returns {modules: [...]}, each with items (Page, File, Assignment, ExternalUrl...). Page items carry page_url for read_page; Assignment items carry content_id for read_assignment."
     )]
     async fn list_modules(&self, Parameters(args): Parameters<CourseArgs>) -> CallToolResult {
         match canvas_api::resolve_course(&self.client, &args.course).await {
@@ -959,7 +1010,12 @@ mod tests {
             }
             "/api/v1/courses" => r#"[{"id":1,"name":"Example Studies","course_code":"ABC1020","term":{"id":3,"name":"2026/27"}}]"#.into(),
             "/api/v1/courses/1/assignments" => format!(
-                r#"[{{"id":11,"course_id":1,"name":"Essay","due_at":"{due}","html_url":"https://canvas.example/courses/1/assignments/11"}}]"#
+                r#"[{{"id":11,"course_id":1,"name":"Essay","due_at":"{due}","html_url":"https://canvas.example/courses/1/assignments/11"}},{{"id":12,"course_id":1,"name":"Essay exemplars","due_at":null,"html_url":"https://canvas.example/courses/1/assignments/12"}}]"#
+            ),
+            // An undated assignment that only shares a file, linked from
+            // its description.
+            "/api/v1/courses/1/assignments/12" if query == "include[]=submission" => format!(
+                r#"{{"id":12,"course_id":1,"name":"Essay exemplars","due_at":null,"html_url":"https://canvas.example/courses/1/assignments/12","submission_types":["none"],"description":"<p>Example essays: <a href=\"{base}/courses/1/files/71?wrap=1\">Workshop 1</a></p>"}}"#
             ),
             "/api/v1/courses/1/modules" => r#"[{"id":21,"name":"Week 1","position":1,"items":[{"id":22,"title":"Intro","type":"Page","page_url":"intro"}]}]"#.into(),
             "/api/v1/courses/1/pages" => r#"[{"url":"intro","title":"Intro"}]"#.into(),
@@ -1126,6 +1182,44 @@ mod tests {
         let result = rpc(&mut write, &mut lines, 102, "tools/call", params).await;
         assert_eq!(result["isError"], json!(true), "an id needs a course");
 
+        // list_assignments with `all` lists the undated assignment too,
+        // after the dated one; `all` needs a course.
+        let arguments = json!({ "course": "ABC1020", "all": true, "within": "unused" });
+        let params = json!({ "name": "list_assignments", "arguments": arguments });
+        let result = rpc(&mut write, &mut lines, 200, "tools/call", params).await;
+        let listed = &result["structuredContent"]["assignments"];
+        assert_eq!(listed[0]["id"], 11, "{result}");
+        assert_eq!(listed[1]["id"], 12, "{result}");
+        assert_eq!(listed[1]["due_at"], Value::Null);
+        let params = json!({ "name": "list_assignments", "arguments": { "all": true } });
+        let result = rpc(&mut write, &mut lines, 201, "tools/call", params).await;
+        assert_eq!(result["isError"], json!(true), "`all` needs a course");
+
+        // read_assignment, named by link and by name, returns the
+        // description and the file it links to.
+        let link = format!("{base}/courses/1/assignments/12?module_item_id=5");
+        for (id, arguments) in [
+            (202, json!({ "assignment": link })),
+            (
+                203,
+                json!({ "assignment": "exemplars", "course": "ABC1020" }),
+            ),
+            (204, json!({ "assignment": "12", "course": "ABC1020" })),
+        ] {
+            let params = json!({ "name": "read_assignment", "arguments": arguments });
+            let result = rpc(&mut write, &mut lines, id, "tools/call", params).await;
+            assert_ne!(result["isError"], json!(true), "{result}");
+            let detail = &result["structuredContent"];
+            assert_eq!(detail["name"], "Essay exemplars", "{detail}");
+            assert_eq!(detail["file_ids"], json!([71]));
+            assert_eq!(detail["untrusted_text"], true);
+            let description = detail["description"].as_str().unwrap();
+            assert!(description.starts_with("Example essays:"), "{description}");
+        }
+        let params = json!({ "name": "read_assignment", "arguments": { "assignment": "12" } });
+        let result = rpc(&mut write, &mut lines, 205, "tools/call", params).await;
+        assert_eq!(result["isError"], json!(true), "an id needs a course");
+
         // list_files finds the file linked only from inside the Intro page.
         let params = json!({ "name": "list_files", "arguments": { "course": "ABC1020" } });
         let result = rpc(&mut write, &mut lines, 103, "tools/call", params).await;
@@ -1191,6 +1285,7 @@ mod tests {
             "auth_status",
             "list_courses",
             "list_assignments",
+            "read_assignment",
             "list_modules",
             "list_pages",
             "read_page",
@@ -1223,6 +1318,8 @@ mod tests {
         let schemas = [
             schemars::schema_for!(CourseArgs),
             schemars::schema_for!(WindowArgs),
+            schemars::schema_for!(AssignmentsArgs),
+            schemars::schema_for!(AssignmentArgs),
             schemars::schema_for!(OptionalCourseArgs),
             schemars::schema_for!(PageArgs),
             schemars::schema_for!(DiscussionArgs),

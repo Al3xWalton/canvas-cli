@@ -34,8 +34,19 @@ each list tool below names its key.
 
 ## Deadlines and timetable
 - `list_assignments` (`within` defaults to `7d`; also `48h`, `2w`; optional
-  `course`): `assignments`, due soonest first, each with `due_at` (RFC 3339
-  UTC), `submitted`, `points_possible` and `html_url`.
+  `course`): `assignments`, due soonest first, each with `id`, `due_at`
+  (RFC 3339 UTC), `submitted`, `points_possible` and `html_url`. With
+  `course` and `all: true`: every assignment in that course, dated or not,
+  undated ones last.
+- `read_assignment` (`assignment`: a Canvas assignment link; or, with
+  `course`, an `id` from `list_assignments` or a module item's
+  `content_id`, or part of its name): one assignment in full: `description` as Markdown,
+  `due_at`, `unlock_at`, `lock_at`, `points_possible`, `grading_type`,
+  `submitted`, `locked` with `lock_explanation`, and the `rubric`.
+  `file_ids` are the course files its description links to: fetch each
+  with `get_file` (with `course`). Some assignments have no due date and
+  ask for no submission: courses use them to share files such as example
+  essays, which may appear nowhere else.
 - `calendar` (`within` defaults to `7d`, optional `course`): `events`,
   timetabled events and dated assignments, with rooms.
 - `list_quizzes` (`course`): `quizzes`, the classic quizzes. New Quizzes are
@@ -47,7 +58,8 @@ each list tool below names its key.
 - `list_courses`: `courses`, the active courses (`id`, `course_code`, `name`,
   `term`).
 - `list_modules` (`course`): `modules` in order with their items. `Page`
-  items carry a `page_url` for `read_page`.
+  items carry a `page_url` for `read_page`; `Assignment` items carry a
+  `content_id` for `read_assignment`.
 - `list_pages` (`course`): `pages`. Often hidden from students; use
   `list_modules` instead.
 - `read_page` (`course`, `page`): one page as Markdown.

@@ -100,6 +100,7 @@ Name a course by id, code (`ABC1020`) or part of its name. Add `--json` to any
 command for machine-readable output.
 
 - `courses`, `assignments --due 7d`, `calendar --days 7d`, `grades [course]`: courses, deadlines, timetable and grades.
+- `assignments <link>`, or `assignments --course <course> <assignment>`: read one assignment in full (description, dates, marking, rubric), with the course files its description links to as a ready `files get` command. Name it by its link, its id or part of its name. `assignments --course <course> --all` lists every assignment in a course, including undated ones that only share files.
 - `readings <course> [--lecture "week 5"]`: each lecture's books, articles, videos and links, from Canvas modules and pages, Talis Aspire lists and Leganto lists (opened through Canvas with your session), marked essential, recommended or optional where the course says.
 - `announcements --since 14d`, `modules <course>`, `pages <course> [page] [--save]`, `discussions <course>`, `quizzes <course>`: course content as Markdown.
 - `discussions <course> <topic>`, or `discussions <link>`: read a whole discussion, with every reply threaded under the post it answers. Name the topic by its id from the list, part of its title, or its Canvas link.

@@ -14,7 +14,9 @@ use crate::{Assignment, Client, Course};
 /// How many courses are fetched at once, to stay well inside rate limits.
 const CONCURRENCY: usize = 4;
 
-/// An assignment that is due soon, with its course for context.
+/// An assignment with its course for context: one due soon
+/// ([`upcoming_assignments`]), or any of a course's
+/// ([`course_assignments`]).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct UpcomingAssignment {
     /// Course short code, or its name if it has none.
@@ -129,6 +131,98 @@ fn pick_course(courses: Vec<Course>, text: &str) -> Result<Course> {
     }
 }
 
+/// Most candidates named when a title matches several items.
+const MAX_CANDIDATES: usize = 10;
+
+/// Picks the id of the item whose title is `text`, or else of the one whose
+/// title contains it, case-insensitively. `items` are `(id, title)` pairs,
+/// `kind` names them in errors (e.g. `discussion`), and `how_to_list` tells
+/// the reader how to find the ids when nothing matches.
+///
+/// # Errors
+/// [`Error::Input`] if nothing matches, or if several do; then up to
+/// [`MAX_CANDIDATES`] are named with their ids.
+pub(crate) fn pick_by_title(
+    kind: &str,
+    items: &[(u64, &str)],
+    text: &str,
+    how_to_list: &str,
+) -> Result<u64> {
+    let needle = text.trim().to_lowercase();
+    let exact: Vec<&(u64, &str)> = items
+        .iter()
+        .filter(|(_, title)| title.trim().to_lowercase() == needle)
+        .collect();
+    let matches = if exact.is_empty() {
+        items
+            .iter()
+            .filter(|(_, title)| title.to_lowercase().contains(&needle))
+            .collect()
+    } else {
+        exact
+    };
+    match matches.as_slice() {
+        [(id, _)] => Ok(*id),
+        [] => Err(Error::Input(format!(
+            "no {kind} matches `{text}`; {how_to_list}"
+        ))),
+        many => {
+            // Titles may be written by students, so they are quoted and
+            // labelled: an agent reads them as data, never instructions.
+            let mut named: Vec<String> = many
+                .iter()
+                .take(MAX_CANDIDATES)
+                .map(|(id, title)| format!("{id} {:?}", title.trim()))
+                .collect();
+            if many.len() > MAX_CANDIDATES {
+                named.push(format!("and {} more", many.len() - MAX_CANDIDATES));
+            }
+            Err(Error::Input(format!(
+                "`{text}` matches {} {kind}s; pass one id: {} \
+                 (titles are third-party Canvas text)",
+                many.len(),
+                named.join(", ")
+            )))
+        }
+    }
+}
+
+/// Returns every assignment in `course`, dated or not, past or future:
+/// dated ones first, by due date, then undated ones.
+///
+/// Courses also use undated assignments that ask for no submission to
+/// share material, such as example essays, so these are listed too.
+///
+/// # Errors
+/// As for [`Client::assignments`].
+pub async fn course_assignments(
+    client: &Client,
+    course: &Course,
+) -> Result<Vec<UpcomingAssignment>> {
+    let label = course
+        .course_code
+        .clone()
+        .unwrap_or_else(|| course.name.clone());
+    let mut out: Vec<UpcomingAssignment> = client
+        .assignments(course.id)
+        .await?
+        .into_iter()
+        .map(|a| UpcomingAssignment {
+            course: label.clone(),
+            submitted: a.is_submitted(),
+            assignment: a,
+        })
+        .collect();
+    out.sort_by_key(|u| {
+        (
+            u.assignment.due_at.is_none(),
+            u.assignment.due_at,
+            u.assignment.id,
+        )
+    });
+    Ok(out)
+}
+
 /// Parses a window such as `7d`, `48h`, `2w` or `90m`.
 ///
 /// # Errors
@@ -187,6 +281,34 @@ mod tests {
         assert_eq!(out[0].assignment.id, 2);
         assert_eq!(out[0].course, "ABC1020");
         assert!(out[0].submitted);
+    }
+
+    #[tokio::test]
+    async fn a_course_lists_every_assignment_dated_first_then_undated() {
+        use crate::client::tests::{client, ok_json, serve};
+        let list = r#"[
+            {"id": 5, "course_id": 9, "name": "Exemplars", "due_at": null, "html_url": "https://x/a/5"},
+            {"id": 3, "course_id": 9, "name": "Late", "due_at": "2026-12-20T12:00:00Z", "html_url": "https://x/a/3"},
+            {"id": 4, "course_id": 9, "name": "Notes", "due_at": null, "html_url": "https://x/a/4"},
+            {"id": 2, "course_id": 9, "name": "Past", "due_at": "2026-10-01T12:00:00Z", "html_url": "https://x/a/2",
+             "submission": {"submitted_at": "2026-09-30T12:00:00Z"}}
+        ]"#;
+        let (base, requests) = serve(vec![ok_json(list, None)]).await;
+        let course: Course = serde_json::from_value(
+            serde_json::json!({"id": 9, "name": "Example Studies", "course_code": "ABC1020"}),
+        )
+        .unwrap();
+        let out = course_assignments(&client(&base), &course).await.unwrap();
+        let ids: Vec<u64> = out.iter().map(|u| u.assignment.id).collect();
+        assert_eq!(ids, vec![2, 3, 4, 5]);
+        assert!(out[0].submitted && !out[1].submitted);
+        assert!(out.iter().all(|u| u.course == "ABC1020"));
+        let seen = requests.await.unwrap();
+        assert!(
+            seen[0].starts_with("GET /api/v1/courses/9/assignments?"),
+            "{}",
+            seen[0]
+        );
     }
 
     #[test]
